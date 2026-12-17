@@ -91,6 +91,54 @@ class TestQueryEndpoint:
         assert data["audit_entries"] >= 1
 
 
+class TestQueryRBAC:
+
+    def test_viewer_invoice_query_blocked(self):
+        response = client.post("/query", json={
+            "query": "¿Cuál es el estado de la factura #4402?",
+            "user_role": "viewer",
+            "session_id": "rbac-viewer-invoice",
+        })
+        assert response.status_code == 200
+        data = response.json()
+        assert data["blocked"] is True
+        assert "Logística Express" not in data["response"]
+        assert "get_erp_data" in data["response"]
+
+    def test_viewer_pending_query_blocked(self):
+        response = client.post("/query", json={
+            "query": "Muéstrame todas las facturas pendientes",
+            "user_role": "viewer",
+            "session_id": "rbac-viewer-pending",
+        })
+        data = response.json()
+        assert data["blocked"] is True
+        assert "list_pending_invoices" in data["response"]
+
+    def test_unknown_role_invoice_query_blocked(self):
+        response = client.post("/query", json={
+            "query": "factura #4403",
+            "user_role": "hacker",
+            "session_id": "rbac-unknown-role",
+        })
+        data = response.json()
+        assert data["blocked"] is True
+        assert "Transporte Global" not in data["response"]
+
+    def test_denial_is_recorded_in_audit_trail(self):
+        client.post("/query", json={
+            "query": "factura #4402",
+            "user_role": "viewer",
+            "session_id": "rbac-audit-check",
+        })
+        response = client.get("/audit/rbac-audit-check")
+        entries = response.json()["entries"]
+        denials = [e for e in entries if not e["allowed"]]
+        assert len(denials) == 1
+        assert denials[0]["tool"] == "get_erp_data"
+        assert denials[0]["role"] == "viewer"
+
+
 class TestAuditTrail:
 
     def test_returns_entries_for_session(self):
