@@ -1,8 +1,9 @@
 """Reconciliation orchestration for invoice queries.
 
-Owns the query flow behind the /query endpoint: prompt validation, intent
-routing, tool chaining and response synthesis, then audit logging. The API
-layer delegates here so the transport never hosts the flow itself.
+Owns the query flow behind the /query endpoint: prompt validation, RBAC
+gating per tool call, intent routing, tool chaining and response synthesis,
+then audit logging. The API layer delegates here so the transport never
+hosts the flow itself.
 """
 
 from __future__ import annotations
@@ -11,7 +12,7 @@ import re
 from dataclasses import dataclass
 
 from src.security.prompt_validator import prompt_validator
-from src.security.rbac import audit_trail
+from src.security.rbac import audit_trail, rbac
 from src.tools.erp_tools import (
     calculate_tax_discrepancy,
     get_erp_data,
@@ -29,6 +30,24 @@ class QueryOutcome:
     blocked: bool = False
     audit_entries: int = 0
     error: str | None = None
+
+
+def _deny_access(role: str, tool: str, query: str, session_id: str) -> QueryOutcome:
+    """Audit an RBAC denial and return the blocked outcome for it."""
+    reason = f"Role '{role}' not authorized for tool '{tool}'"
+    audit_trail.log(
+        role=role,
+        tool=tool,
+        query=query[:200],
+        allowed=False,
+        session_id=session_id,
+        denial_reason=reason,
+    )
+    return QueryOutcome(
+        response=f"⛔ Consulta bloqueada: {reason}",
+        blocked=True,
+        audit_entries=audit_trail.count(session_id),
+    )
 
 
 async def process_query(query: str, user_role: str, session_id: str) -> QueryOutcome:
@@ -60,6 +79,10 @@ async def process_query(query: str, user_role: str, session_id: str) -> QueryOut
         order_match = ORDER_ID_PATTERN.search(query)
 
         if "pendiente" in query_lower or "pending" in query_lower:
+            if not rbac.check_access(user_role, "list_pending_invoices"):
+                return _deny_access(
+                    user_role, "list_pending_invoices", query, session_id
+                )
             result = await list_pending_invoices()
             if result["success"]:
                 invoices = result["data"]["invoices"]
@@ -73,6 +96,8 @@ async def process_query(query: str, user_role: str, session_id: str) -> QueryOut
                 response_parts.append(f"⚠️ Error: {result['error']}")
 
         elif order_match:
+            if not rbac.check_access(user_role, "get_erp_data"):
+                return _deny_access(user_role, "get_erp_data", query, session_id)
             order_id = order_match.group(1)
             erp_result = await get_erp_data(order_id)
             if erp_result["success"]:
@@ -87,6 +112,10 @@ async def process_query(query: str, user_role: str, session_id: str) -> QueryOut
                     response_parts.append(f"📝 Razón: {data['discrepancy_reason']}")
 
                     # Chain to tax calculation
+                    if not rbac.check_access(user_role, "calculate_tax_discrepancy"):
+                        return _deny_access(
+                            user_role, "calculate_tax_discrepancy", query, session_id
+                        )
                     tax_result = await calculate_tax_discrepancy(data["amount"], data["region"])
                     if tax_result.get("success", True):
                         response_parts.append("\n🧮 Cálculo de impuesto:")
